@@ -4,7 +4,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>EDIL3D AR 0.7.1</title>
+<title>EDIL3D AR 0.7.2</title>
 <style>
 body{margin:0;background:#142638;color:white;font:15px system-ui}
 canvas{position:fixed;inset:0}
@@ -18,7 +18,7 @@ button:disabled{opacity:.35}
 input{width:55px}
 #point,#close{background:#ffda75}
 #undo,#clear{background:#ffc5bc}
-small{display:block;margin-top:6px}
+small{display:block;margin-top:5px}
 progress{width:100%;height:10px;accent-color:#00ff88}
 #quality{color:#a8f0d1}
 </style>
@@ -26,20 +26,16 @@ progress{width:100%;height:10px;accent-color:#00ff88}
 <body>
 <div id="ui">
 <div id="top" class="panel">
-<b>EDIL3D AR 0.7.1</b>
-<div id="status">Avvio automatico</div>
+<b>EDIL3D AR 0.7.2</b>
+<div id="status">Pronto</div>
 <progress id="progress" max="100" value="0"></progress>
 <div id="quality">Calibrazione: attesa</div>
 <small id="tracking">Tracking: attesa</small>
 <small id="measure">Pareti: 0</small>
 </div>
 <div id="bottom" class="panel">
-<label>H m
-<input id="h" type="number" value="2.70" step="0.1">
-</label>
-<label>S cm
-<input id="t" type="number" value="10">
-</label>
+<label>H m <input id="h" type="number" value="2.70" step="0.1"></label>
+<label>S cm <input id="t" type="number" value="10"></label>
 <button id="external">30 cm</button><br>
 <button id="start">Avvia AR</button>
 <button id="scan">Nuova scansione</button><br>
@@ -49,9 +45,10 @@ progress{width:100%;height:10px;accent-color:#00ff88}
 <button id="trace">Solo traccia</button><br>
 <button id="undo">Elimina ultima</button>
 <button id="clear">Cancella tutto</button>
-<small>Prototipo sperimentale. Verificare le misure reali.</small>
+<small>Precisione sperimentale. Verificare con metro o laser.</small>
 </div>
 </div>
+
 <script type="module">
 import * as T from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
 
@@ -69,21 +66,29 @@ renderer.xr.enabled=true;
 renderer.xr.setReferenceSpaceType('local');
 document.body.appendChild(renderer.domElement);
 
+const project=new T.Group();
+scene.add(project);
+
 let session=null;
 let source=null;
 let floor=null;
-let floorRef=null;
+let origin=null;
+let anchor=null;
+let anchorPending=false;
+let anchorToken=0;
+let anchorValid=false;
+let tracking=false;
+let ready=false;
+let starting=false;
+let trace=false;
+let smooth=null;
 let samples=[];
 let walls=[];
-let points=[];
 let path=[];
-let trace=false;
-let tracking=false;
-let smooth=null;
 let lastSample=0;
-let lastHitTime=0;
-let pendingFloor=false;
-let starting=false;
+let lastEvidence=0;
+let scanStart=null;
+let conflict=0;
 
 const position=new T.Vector3();
 const direction=new T.Vector3();
@@ -102,12 +107,12 @@ side:T.DoubleSide
 ret.visible=false;
 scene.add(ret);
 
-const lineGeometry=new T.BufferGeometry();
-lineGeometry.setAttribute('position',
+const geometry=new T.BufferGeometry();
+geometry.setAttribute('position',
 new T.BufferAttribute(new Float32Array(6),3));
 
 const preview=new T.Line(
-lineGeometry,
+geometry,
 new T.LineBasicMaterial({color:0xffdd00})
 );
 
@@ -115,9 +120,9 @@ preview.frustumCulled=false;
 preview.visible=false;
 scene.add(preview);
 
-function median(a){
-const b=[...a].sort((x,y)=>x-y);
-return b[Math.floor(b.length/2)];
+function median(values){
+const a=[...values].sort((x,y)=>x-y);
+return a[Math.floor(a.length/2)];
 }
 
 function measure(extra=''){
@@ -127,65 +132,56 @@ $('measure').textContent=
 }
 
 function controls(){
-const ready=tracking&&floor!==null;
-$('point').disabled=!ready||!ret.visible;
-$('close').disabled=!ready||path.length<3;
+const usable=tracking&&ready&&
+anchorValid&&conflict<5;
+
+$('point').disabled=!usable||!ret.visible;
+$('close').disabled=!usable||path.length<3;
 $('finish').disabled=!path.length;
 $('undo').disabled=!walls.length;
-$('clear').disabled=!points.length;
-$('scan').disabled=!session||points.length>0;
+$('clear').disabled=!walls.length&&!path.length;
+$('scan').disabled=!session||walls.length>0||path.length>0;
+
 $('point').textContent=path.length?
 'Punto successivo':'Primo punto';
 }
 
-function deleteRef(r){
-r.active=false;
-if(r.anchor){
-try{r.anchor.delete()}catch(e){}
-}
+function releaseAnchor(){
+anchorToken++;
+
+if(anchor){
+try{anchor.delete()}catch(e){}
 }
 
-function makeRef(v){
-return {
-pos:v.clone(),
-fixed:v.clone(),
-anchor:null,
-pending:true,
-active:true
-};
+anchor=null;
+anchorPending=false;
+anchorValid=false;
 }
 
-function updateRef(r,frame,space){
-if(!r||!r.active)return;
+function resetScan(){
+releaseAnchor();
 
-if(r.pending){
-r.pending=false;
-if(typeof frame.createAnchor==='function'){
-try{
-const tr=new XRRigidTransform({
-x:r.fixed.x,
-y:r.fixed.y,
-z:r.fixed.z
-});
-frame.createAnchor(tr,space)
-.then(a=>{
-if(r.active&&session)r.anchor=a;
-else a.delete();
-}).catch(()=>{});
-}catch(e){}
-}
-}
+floor=null;
+origin=null;
+ready=false;
+smooth=null;
+samples=[];
+lastSample=0;
+lastEvidence=0;
+scanStart=null;
+conflict=0;
 
-if(r.anchor){
-try{
-const pose=frame.getPose(
-r.anchor.anchorSpace,space);
-if(pose){
-const p=pose.transform.position;
-r.pos.set(p.x,p.y,p.z);
-}
-}catch(e){}
-}
+ret.visible=false;
+preview.visible=false;
+
+project.position.set(0,0,0);
+project.quaternion.identity();
+
+$('progress').value=0;
+$('quality').textContent='Ricerca pavimento';
+
+status('Inquadra lentamente diverse zone del pavimento');
+controls();
 }
 
 function box(group,x,y,z,a,b,c,opacity){
@@ -198,115 +194,78 @@ opacity,
 depthWrite:opacity===1
 })
 );
+
 mesh.position.set(x,y,z);
 group.add(mesh);
 return mesh;
 }
 
 function createWall(a,b){
+
 const h=Number($('h').value);
 const t=Number($('t').value)/100;
+
+const l=Math.hypot(b.x-a.x,b.z-a.z);
 
 if(!(h>0&&h<=6&&t>0&&t<=1)){
 status('Controlla altezza e spessore');
 return false;
 }
 
-const l=Math.hypot(
-b.pos.x-a.pos.x,b.pos.z-a.pos.z);
-
 if(l<.10||l>30){
-status('Distanza non valida');
+status('Lunghezza non valida');
 return false;
 }
 
 const group=new T.Group();
-const body=box(group,.5,h/2,0,1,h,t,.28);
+group.position.copy(a);
+
+group.rotation.y=
+-Math.atan2(b.z-a.z,b.x-a.x);
+
+const body=box(
+group,l/2,h/2,0,l,h,t,.28
+);
+
 body.visible=!trace;
 
 for(const z of [-t/2,t/2]){
-box(group,.5,.008,z,1,.008,.015,1);
+box(group,l/2,.008,z,l,.008,.015,1);
 }
 
-const end1=box(group,0,.008,0,.015,.008,t,1);
-const end2=box(group,1,.008,0,.015,.008,t,1);
+for(const x of [0,l]){
+box(group,x,.008,0,.015,.008,t,1);
+}
 
-scene.add(group);
+project.add(group);
 
 walls.push({
-a,b,group,body,end1,end2,length:l
+a:a.clone(),
+b:b.clone(),
+group,body,length:l
 });
 
-updateWall(walls[walls.length-1]);
 measure('Ultima: '+l.toFixed(2)+' m');
 return true;
 }
 
-function updateWall(w){
-const a=w.a.pos;
-const b=w.b.pos;
-
-w.group.position.set(a.x,floor,a.z);
-w.group.rotation.y=
--Math.atan2(b.z-a.z,b.x-a.x);
-
-const l=Math.hypot(b.x-a.x,b.z-a.z);
-w.group.scale.x=Math.max(.001,l);
-w.end1.scale.x=1/Math.max(.001,l);
-w.end2.scale.x=1/Math.max(.001,l);
-}
-
 function removeWall(w){
-scene.remove(w.group);
+project.remove(w.group);
+
 for(const m of w.group.children){
 m.geometry.dispose();
 m.material.dispose();
 }
 }
 
-function removeUnused(){
-const used=new Set(path);
-for(const w of walls){
-used.add(w.a);
-used.add(w.b);
-}
-points=points.filter(p=>{
-if(used.has(p))return true;
-deleteRef(p);
-return false;
-});
-}
-
 function clearAll(){
 for(const w of walls)removeWall(w);
-for(const p of points)deleteRef(p);
 walls=[];
-points=[];
 path=[];
 preview.visible=false;
 measure();
 controls();
 }
-
-function resetScan(){
-if(floorRef)deleteRef(floorRef);
-floorRef=null;
-floor=null;
-samples=[];
-smooth=null;
-lastSample=0;
-lastHitTime=0;
-pendingFloor=false;
-ret.visible=false;
-$('progress').value=0;
-$('quality').textContent='Ricerca pavimento';
-status('Inquadra lentamente il pavimento');
-controls();
-}
-
-$('scan').onclick=()=>{
-if(!points.length)resetScan();
-};
 
 $('external').onclick=()=>{
 const v=Number($('t').value)!==30;
@@ -314,32 +273,47 @@ $('t').value=v?30:10;
 $('external').textContent=v?'10 cm':'30 cm';
 };
 
+$('scan').onclick=()=>{
+if(!walls.length&&!path.length)resetScan();
+};
+
 $('point').onclick=()=>{
-if(!tracking||!ret.visible||floor===null)return;
+if(!ready||!tracking||!anchorValid||
+conflict>=5||!ret.visible)return;
 
-const v=ret.position.clone();
-v.y=floor;
+project.updateMatrixWorld(true);
 
-let p=null;
+let p=project.worldToLocal(
+ret.position.clone()
+);
 
-for(const old of points){
+p.y=0;
+
+const existing=walls.flatMap(w=>[w.a,w.b])
+.concat(path);
+
+let nearest=null;
+let best=.08;
+
+for(const old of existing){
 const d=Math.hypot(
-old.pos.x-v.x,old.pos.z-v.z);
-if(d<.08){
-p=old;
-break;
+old.x-p.x,old.z-p.z
+);
+
+if(d<best){
+best=d;
+nearest=old;
 }
 }
 
-const fresh=!p;
-if(fresh)p=makeRef(v);
+if(nearest)p=nearest.clone();
 
 if(path.length){
-const previous=path[path.length-1];
-if(!createWall(previous,p))return;
+const a=path[path.length-1];
+
+if(!createWall(a,p))return;
 }
 
-if(fresh)points.push(p);
 path.push(p);
 
 status('Punto fissato. Continua il percorso');
@@ -347,12 +321,15 @@ controls();
 };
 
 $('close').onclick=()=>{
-if(!tracking||floor===null||path.length<3)return;
+if(!ready||!tracking||!anchorValid||
+conflict>=5||path.length<3)return;
 
 const a=path[path.length-1];
 const b=path[0];
 
-if(a!==b&&!createWall(a,b))return;
+if(a.distanceTo(b)>.01){
+if(!createWall(a,b))return;
+}
 
 path=[];
 status('Stanza chiusa');
@@ -362,16 +339,16 @@ controls();
 $('finish').onclick=()=>{
 path=[];
 preview.visible=false;
-removeUnused();
+measure();
 status('Percorso completato');
 controls();
 };
 
 $('undo').onclick=()=>{
 if(!walls.length)return;
+
 removeWall(walls.pop());
 path=[];
-removeUnused();
 measure();
 status('Ultima parete eliminata');
 controls();
@@ -380,96 +357,32 @@ controls();
 $('clear').onclick=()=>{
 if(confirm('Cancellare tutte le pareti?')){
 clearAll();
-status('Progetto cancellato');
+resetScan();
 }
 };
 
 $('trace').onclick=()=>{
 trace=!trace;
-for(const w of walls)w.body.visible=!trace;
+
+for(const w of walls){
+w.body.visible=!trace;
+}
+
 $('trace').textContent=trace?
 'Mostra muri':'Solo traccia';
 };
 
-$('start').onclick=async()=>{
-if(starting)return;
+function findCandidates(frame,space){
+
+const candidates=[];
+let count=0;
+
+if(!source)return {candidates,count};
 
 try{
-if(session){
-await session.end();
-return;
-}
 
-starting=true;
-
-session=await navigator.xr.requestSession(
-'immersive-ar',{
-requiredFeatures:['local','dom-overlay','hit-test'],
-optionalFeatures:['anchors'],
-domOverlay:{root:$('ui')}
-});
-
-session.addEventListener('end',()=>{
-clearAll();
-if(source){
-try{source.cancel()}catch(e){}
-}
-source=null;
-session=null;
-tracking=false;
-resetScan();
-$('start').textContent='Avvia AR';
-status('Sessione terminata');
-});
-
-await renderer.xr.setSession(session);
-
-const viewer=await session.requestReferenceSpace('viewer');
-
-source=await session.requestHitTestSource({
-space:viewer
-});
-
-resetScan();
-$('start').textContent='Esci AR';
-
-}catch(e){
-status('Errore AR: '+e.message);
-if(session){
-try{await session.end()}catch(err){}
-}
-}finally{
-starting=false;
-}
-};
-
-renderer.setAnimationLoop((time,frame)=>{
-
-if(frame&&session){
-
-const space=renderer.xr.getReferenceSpace();
-const pose=space?frame.getViewerPose(space):null;
-
-tracking=!!pose&&!pose.emulatedPosition;
-ret.visible=false;
-preview.visible=false;
-
-if(tracking){
-
-const p=pose.transform.position;
-const q=pose.transform.orientation;
-
-position.set(p.x,p.y,p.z);
-quaternion.set(q.x,q.y,q.z,q.w);
-direction.set(0,0,-1).applyQuaternion(quaternion);
-
-let hit=null;
-let surfaces=0;
-
-if(source){
-try{
 const hits=frame.getHitTestResults(source);
-surfaces=hits.length;
+count=hits.length;
 
 for(const result of hits){
 
@@ -486,117 +399,418 @@ const v=new T.Vector3()
 
 const height=position.y-v.y;
 
-if(normal.y>.94&&height>.45&&height<2.5){
-hit=v;
-break;
+if(normal.y>.95&&
+height>.30&&height<2.8&&
+position.distanceTo(v)<6){
+
+candidates.push(v);
+
 }
 
 }
+
 }catch(e){}
+
+candidates.sort((a,b)=>a.y-b.y);
+
+return {candidates,count};
 }
 
-if(floor===null){
+function analyse(time){
 
-if(time-lastHitTime>1200){
-samples=[];
-}
-
-if(hit){
-
-lastHitTime=time;
-
-if(time-lastSample>100){
-lastSample=time;
-
-samples.push({
-y:hit.y,
-x:hit.x,
-z:hit.z
-});
-
-if(samples.length>30)samples.shift();
-}
-
-}
-
-let good=[];
-
-if(samples.length){
-
-const low=Math.min(...samples.map(s=>s.y));
-
-good=samples.filter(
-s=>Math.abs(s.y-low)<.035
+samples=samples.filter(
+s=>time-s.time<15000
 );
 
+const sorted=[...samples]
+.sort((a,b)=>a.y-b.y);
+
+const clusters=[];
+
+for(const s of sorted){
+
+let c=clusters.find(g=>
+Math.abs(g.y-s.y)<.035
+);
+
+if(!c){
+c={y:s.y,items:[]};
+clusters.push(c);
 }
+
+c.items.push(s);
+
+c.y=median(c.items.map(p=>p.y));
+
+}
+
+const qualified=clusters.filter(
+c=>c.items.length>=8
+);
+
+const best=qualified[0]||clusters[0];
+
+if(!best)return null;
+
+const first=best.items[0];
 
 let spread=0;
+let movement=0;
 
-if(good.length>1){
-const first=good[0];
+for(const s of best.items){
 
-spread=Math.max(...good.map(s=>
-Math.hypot(s.x-first.x,s.z-first.z)
-));
+spread=Math.max(spread,
+Math.hypot(s.x-first.x,s.z-first.z));
+
+movement=Math.max(movement,
+Math.hypot(s.cx-first.cx,s.cz-first.cz));
+
 }
 
-const progress=Math.min(
-100,
-good.length/20*70+
-Math.min(1,spread/.35)*30
-);
+return {
+y:best.y,
+items:best.items,
+count:best.items.length,
+spread,movement,
+duration:best.items[best.items.length-1].time-
+first.time
+};
 
-$('progress').value=progress;
-
-$('quality').textContent=
-'Scansione: '+Math.round(progress)+'%';
-
-if(!hit){
-status('Cerca una superficie orizzontale. Muovi lentamente il telefono');
-}else{
-status('Analisi del pavimento in corso');
 }
 
-if(good.length>=20&&spread>=.35&&hit){
+function lockFloor(candidate,frame,space){
 
-floor=median(good.map(s=>s.y));
+if(anchorPending)return;
 
-floorRef=makeRef(
-new T.Vector3(hit.x,floor,hit.z)
+if(typeof frame.createAnchor!=='function'){
+status('Ancoraggi AR non disponibili');
+return;
+}
+
+const last=candidate.items[
+candidate.items.length-1
+];
+
+origin=new T.Vector3(
+last.x,candidate.y,last.z
 );
+
+const tr=new XRRigidTransform({
+x:origin.x,
+y:origin.y,
+z:origin.z
+});
+
+anchorPending=true;
+const token=++anchorToken;
+const currentSession=session;
+
+status('Creazione ancoraggio del pavimento');
+
+try{
+
+frame.createAnchor(tr,space)
+.then(a=>{
+
+if(session!==currentSession||
+token!==anchorToken){
+a.delete();
+return;
+}
+
+anchor=a;
+floor=origin.y;
+project.position.copy(origin);
+
+ready=true;
+anchorPending=false;
+smooth=null;
+lastEvidence=performance.now();
 
 $('progress').value=100;
 status('Piano stimato. Inizia il tracciamento');
+
+}).catch(()=>{
+
+if(token!==anchorToken)return;
+
+anchorPending=false;
+status('Ancoraggio non riuscito. Continua la scansione');
+
+});
+
+}catch(e){
+
+anchorPending=false;
+status('Ancoraggio non disponibile');
+
+}
+
+}
+
+$('start').onclick=async()=>{
+
+if(starting)return;
+
+try{
+
+if(session){
+await session.end();
+return;
+}
+
+starting=true;
+
+session=await navigator.xr.requestSession(
+'immersive-ar',{
+requiredFeatures:[
+'local','dom-overlay','hit-test'
+],
+optionalFeatures:['anchors'],
+domOverlay:{root:$('ui')}
+});
+
+session.addEventListener('end',()=>{
+
+clearAll();
+releaseAnchor();
+
+if(source){
+try{source.cancel()}catch(e){}
+}
+
+source=null;
+session=null;
+tracking=false;
+
+resetScan();
+
+$('start').textContent='Avvia AR';
+$('tracking').textContent='Tracking: attesa';
+status('Sessione terminata');
+
+});
+
+await renderer.xr.setSession(session);
+
+const viewer=
+await session.requestReferenceSpace('viewer');
+
+source=await session.requestHitTestSource({
+space:viewer
+});
+
+resetScan();
+$('start').textContent='Esci AR';
+
+}catch(e){
+
+if(session){
+try{await session.end()}catch(err){}
+}
+
+status('Errore AR: '+e.message);
+
+}finally{
+starting=false;
+}
+
+};
+
+renderer.setAnimationLoop((time,frame)=>{
+
+if(frame&&session){
+
+const space=renderer.xr.getReferenceSpace();
+
+const pose=space?
+frame.getViewerPose(space):null;
+
+tracking=!!pose&&!pose.emulatedPosition;
+
+ret.visible=false;
+preview.visible=false;
+anchorValid=false;
+
+if(tracking){
+
+const p=pose.transform.position;
+const q=pose.transform.orientation;
+
+position.set(p.x,p.y,p.z);
+
+quaternion.set(q.x,q.y,q.z,q.w);
+
+direction.set(0,0,-1)
+.applyQuaternion(quaternion);
+
+const result=findCandidates(frame,space);
+
+const hits=result.candidates;
+
+if(!ready){
+
+if(scanStart===null)scanStart=time;
+
+if(time-lastSample>=150&&hits.length){
+
+lastSample=time;
+
+const lowest=hits[0];
+
+samples.push({
+x:lowest.x,
+y:lowest.y,
+z:lowest.z,
+cx:position.x,
+cz:position.z,
+time
+});
+
+}
+
+const best=analyse(time);
+
+let progress=0;
+
+if(best){
+
+progress=
+Math.min(1,best.count/35)*35+
+Math.min(1,best.spread/.8)*25+
+Math.min(1,best.movement/.25)*20+
+Math.min(1,best.duration/5000)*20;
+
+}
+
+$('progress').value=Math.min(99,progress);
+
+$('quality').textContent=
+'Scansione: '+Math.round(
+Math.min(99,progress)
+)+'%';
+
+if(!anchorPending){
+
+if(!hits.length){
+
+status('Pavimento non rilevato. Inquadra altre zone');
+
+}else{
+
+status('Scansione: spostati lentamente in una zona sicura');
+
 }
 
 }
 
-if(floorRef){
+if(best&&
+best.count>=35&&
+best.spread>=.8&&
+best.movement>=.25&&
+best.duration>=5000&&
+time-scanStart>=8000&&
+hits.length&&
+Math.abs(hits[0].y-best.y)<.05){
 
-updateRef(floorRef,frame,space);
-floor=floorRef.pos.y;
+lockFloor(best,frame,space);
+
+}
+
+}
+
+if(ready&&anchor){
+
+try{
+
+const ap=frame.getPose(
+anchor.anchorSpace,space
+);
+
+if(ap){
+
+const a=ap.transform.position;
+
+project.position.set(a.x,a.y,a.z);
+
+const aq=ap.transform.orientation;
+
+const euler=new T.Euler()
+.setFromQuaternion(
+new T.Quaternion(aq.x,aq.y,aq.z,aq.w),
+'YXZ'
+);
+
+project.rotation.set(0,euler.y,0);
+
+floor=a.y;
+anchorValid=true;
+
+}
+
+}catch(e){}
+
+if(anchorValid){
 
 const height=position.y-floor;
 
 $('quality').textContent=
-'Piano bloccato | Altezza stimata: '+
+'Piano AR | Altezza stimata: '+
 height.toFixed(2)+' m';
 
-if(direction.y<-.25){
+if(time-lastEvidence>150&&hits.length){
+
+lastEvidence=time;
+
+const lowest=hits[0];
+
+if(lowest.y<floor-.10){
+
+conflict++;
+
+}else{
+
+conflict=Math.max(0,conflict-1);
+
+}
+
+}
+
+if(conflict>=5){
+
+if(!walls.length&&!path.length){
+
+resetScan();
+status('Piano inferiore rilevato. Ricalibrazione');
+
+}else{
+
+status('Piano incoerente. Tracciamento sospeso');
+
+}
+
+}
+
+if(ready&&conflict<5&&
+direction.y<-.30&&height>.15){
 
 const distance=
 (floor-position.y)/direction.y;
 
-if(distance>0&&distance<6){
+if(distance>0&&distance<4){
 
 const target=position.clone()
 .addScaledVector(direction,distance);
 
-if(!smooth||smooth.distanceTo(target)>.20){
+if(!smooth||
+smooth.distanceTo(target)>.18){
+
 smooth=target.clone();
+
 }else{
-smooth.lerp(target,.35);
+
+smooth.lerp(target,.25);
+
 }
 
 smooth.y=floor;
@@ -614,20 +828,19 @@ smooth=null;
 
 }
 
-for(const p of points){
-updateRef(p,frame,space);
 }
 
-for(const w of walls){
-updateWall(w);
-}
+if(path.length&&ret.visible&&ready){
 
-if(path.length&&ret.visible){
+project.updateMatrixWorld(true);
 
-const a=path[path.length-1].pos;
+const a=project.localToWorld(
+path[path.length-1].clone()
+);
+
 const b=ret.position;
 
-const arr=lineGeometry.attributes.position;
+const arr=geometry.attributes.position;
 
 arr.setXYZ(0,a.x,floor+.015,a.z);
 arr.setXYZ(1,b.x,floor+.015,b.z);
@@ -641,41 +854,49 @@ Math.hypot(b.x-a.x,b.z-a.z)
 
 }
 
-const anchored=points.filter(p=>p.anchor).length;
-
 $('tracking').textContent=
-'Tracking: OK | Superfici: '+surfaces+
-' | Punti ancorati: '+anchored+'/'+points.length+
-(floorRef&&floorRef.anchor?
-' | Piano AR':'');
+'Tracking: OK | Superfici: '+result.count+
+(ready?(anchorValid?
+' | Piano ancorato':
+' | Ancoraggio perso'):'')+
+(conflict>=5?' | ATTENZIONE':'');
 
 }else{
 
 smooth=null;
 
-if(floor===null)samples=[];
+if(!ready)samples=[];
 
 $('tracking').textContent=
 'Tracking insufficiente: fermati';
 
 }
 
+project.visible=tracking&&ready&&
+anchorValid&&conflict<5;
+
 controls();
+
 }
 
 renderer.render(scene,camera);
+
 });
 
 controls();
 
 if(!navigator.xr){
+
 status('WebXR non disponibile. Usa Chrome.');
+
 }else{
+
 navigator.xr.isSessionSupported('immersive-ar')
 .then(ok=>status(ok?
-'Pronto per la scansione automatica':
+'Pronto per la scansione avanzata':
 'AR non supportata'))
 .catch(e=>status(e.message));
+
 }
 </script>
 </body>
