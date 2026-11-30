@@ -4,48 +4,55 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>EDIL3D AR 0.6</title>
+<title>EDIL3D AR 0.7</title>
 <style>
 body{margin:0;background:#142638;color:white;font:15px system-ui}
 canvas{position:fixed;inset:0}
 #ui{position:fixed;inset:0;z-index:10;pointer-events:none}
-.panel{background:#142638eb;padding:12px;border-radius:12px;pointer-events:auto}
+.panel{background:#142638ed;padding:12px;border-radius:12px;pointer-events:auto}
 #top{position:absolute;top:10px;left:10px;right:10px}
 #bottom{position:absolute;bottom:15px;left:10px;right:10px}
 button,input,select{padding:9px;margin:3px;border:0;border-radius:7px;font:inherit}
 button{background:#a8f0d1;color:#102820;font-weight:bold}
-button:disabled{opacity:.45}
+button:disabled{opacity:.4}
 input{width:55px}
-#lock{background:#ffda75}
+#a,#b{background:#ffda75}
+#undo,#clear{background:#ffc5bc}
 small{display:block;margin-top:5px}
 </style>
 </head>
 <body>
 <div id="ui">
 <div id="top" class="panel">
-<b>EDIL3D AR 0.6</b>
+<b>EDIL3D AR 0.7</b>
 <div id="status">Caricamento...</div>
 <small id="tracking">Tracking: attesa</small>
+<small id="measure">Pareti: 0</small>
 </div>
 <div id="bottom" class="panel">
 <select id="method">
 <option value="manual">Manuale</option>
 <option value="auto">Automatico</option>
 </select>
-<label>Altezza telefono m
+<label>Telefono m
 <input id="phone" type="number" value="1.40" step="0.05">
 </label><br>
-<label>L m <input id="l" type="number" value="1" step="0.1"></label>
-<label>H m <input id="h" type="number" value="2.70" step="0.1"></label>
-<label>S cm <input id="t" type="number" value="10"></label><br>
+<label>H m
+<input id="h" type="number" value="2.70" step="0.1">
+</label>
+<label>S cm
+<input id="t" type="number" value="10">
+</label>
+<button id="external">30 cm</button><br>
 <button id="start">Avvia AR</button>
-<button id="calibrate">Calibra</button>
-<button id="place">Posiziona</button>
-<button id="lock">Blocca parete</button>
-<button id="rotate">Ruota 15°</button>
+<button id="calibrate">Calibra</button><br>
+<button id="a">Punto A</button>
+<button id="b">Punto B</button>
+<button id="cancel">Annulla punto</button><br>
 <button id="trace">Solo traccia</button>
-<button id="reset">Riposiziona</button>
-<small>Prototipo: verificare con metro o laser.</small>
+<button id="undo">Elimina ultima</button>
+<button id="clear">Cancella tutto</button>
+<small>Misure indicative. Verificare con metro o laser.</small>
 </div>
 </div>
 <script type="module">
@@ -59,55 +66,81 @@ const camera=new T.PerspectiveCamera();
 const renderer=new T.WebGLRenderer({
 alpha:true,antialias:true
 });
+
 renderer.setSize(innerWidth,innerHeight);
 renderer.xr.enabled=true;
 renderer.xr.setReferenceSpaceType('local');
 document.body.appendChild(renderer.domElement);
 
-const wall=new T.Group();
-wall.visible=false;
-scene.add(wall);
-
-const ret=new T.Mesh(
-new T.RingGeometry(.065,.085,48).rotateX(-Math.PI/2),
-new T.MeshBasicMaterial({
-color:0x00ff99,side:T.DoubleSide
-})
-);
-ret.visible=false;
-scene.add(ret);
-
 let session=null;
 let source=null;
-let anchor=null;
-let locked=false;
-let placed=false;
-let trace=false;
 let floorY=null;
-let pendingAnchor=false;
 let trackingOK=false;
-let lastHit=null;
-let yaw=0;
+let pointA=null;
+let trace=false;
+let walls=[];
 
-const fixedPosition=new T.Vector3();
 const position=new T.Vector3();
 const direction=new T.Vector3();
 const rotation=new T.Quaternion();
 const matrix=new T.Matrix4();
 
-function rebuild(){
-const l=Number($('l').value);
-const h=Number($('h').value);
-const t=Number($('t').value)/100;
-if(!(l>0&&l<=30&&h>0&&h<=6&&t>0&&t<=1))return;
+const ret=new T.Mesh(
+new T.RingGeometry(.055,.075,48)
+.rotateX(-Math.PI/2),
+new T.MeshBasicMaterial({
+color:0x00ff88,
+side:T.DoubleSide
+})
+);
+ret.visible=false;
+scene.add(ret);
 
-for(const o of [...wall.children]){
-wall.remove(o);
-o.geometry.dispose();
-o.material.dispose();
+const marker=new T.Mesh(
+new T.SphereGeometry(.035,16,16),
+new T.MeshBasicMaterial({color:0xffdd00})
+);
+marker.visible=false;
+scene.add(marker);
+
+const previewGeometry=new T.BufferGeometry();
+previewGeometry.setAttribute(
+'position',
+new T.BufferAttribute(new Float32Array(6),3)
+);
+
+const preview=new T.Line(
+previewGeometry,
+new T.LineBasicMaterial({color:0xffdd00})
+);
+preview.frustumCulled=false;
+preview.visible=false;
+scene.add(preview);
+
+function controls(){
+$('a').disabled=!trackingOK||!ret.visible;
+$('b').disabled=!trackingOK||!ret.visible||!pointA;
+$('cancel').disabled=!pointA;
+$('undo').disabled=!walls.length;
+$('clear').disabled=!walls.length&&!pointA;
+$('calibrate').disabled=!trackingOK||walls.length>0||!!pointA;
 }
 
-function box(x,y,z,a,b,c,opacity){
+function measure(extra=''){
+$('measure').textContent=
+'Pareti: '+walls.length+
+(extra?' | '+extra:'');
+}
+
+function cancelPoint(){
+pointA=null;
+marker.visible=false;
+preview.visible=false;
+measure();
+controls();
+}
+
+function addBox(group,x,y,z,a,b,c,opacity){
 const mesh=new T.Mesh(
 new T.BoxGeometry(a,b,c),
 new T.MeshBasicMaterial({
@@ -118,98 +151,141 @@ depthWrite:opacity===1
 })
 );
 mesh.position.set(x,y,z);
-wall.add(mesh);
+group.add(mesh);
+return mesh;
 }
 
-if(!trace)box(l/2,h/2,0,l,h,t,.28);
+function createWall(a,b,h,t){
+const length=Math.hypot(b.x-a.x,b.z-a.z);
+const group=new T.Group();
+group.position.copy(a);
+
+const yaw=-Math.atan2(b.z-a.z,b.x-a.x);
+group.rotation.y=yaw;
+
+const body=addBox(
+group,length/2,h/2,0,length,h,t,.28
+);
+body.visible=!trace;
+
 for(const z of [-t/2,t/2]){
-box(l/2,.008,z,l,.008,.015,1);
+addBox(group,length/2,.008,z,length,.008,.015,1);
 }
-for(const x of [0,l]){
-box(x,.008,0,.015,.008,t,1);
+for(const x of [0,length]){
+addBox(group,x,.008,0,.015,.008,t,1);
+}
+
+scene.add(group);
+
+walls.push({
+group,body,length,yaw,
+fixed:a.clone(),
+anchor:null,
+pending:true,
+active:true
+});
+
+return length;
+}
+
+function removeWall(w){
+w.active=false;
+if(w.anchor){
+try{w.anchor.delete()}catch(e){}
+}
+scene.remove(w.group);
+for(const mesh of w.group.children){
+mesh.geometry.dispose();
+mesh.material.dispose();
 }
 }
 
-rebuild();
-
-function clearAnchor(){
-if(anchor){
-try{anchor.delete()}catch(e){}
-anchor=null;
-}
-pendingAnchor=false;
+function clearAll(){
+for(const w of walls)removeWall(w);
+walls=[];
+cancelPoint();
+measure();
 }
 
-function controls(){
-$('place').disabled=locked;
-$('rotate').disabled=locked;
-$('calibrate').disabled=locked;
-$('lock').disabled=!placed;
-$('lock').textContent=locked?
-'Sblocca parete':'Blocca parete';
-}
-
-controls();
-
-for(const id of ['l','h','t']){
-$(id).onchange=rebuild;
-}
-
-$('trace').onclick=()=>{
-trace=!trace;
-$('trace').textContent=trace?
-'Mostra parete':'Solo traccia';
-rebuild();
+$('external').onclick=()=>{
+const external=Number($('t').value)!==30;
+$('t').value=external?30:10;
+$('external').textContent=external?'10 cm':'30 cm';
 };
 
 $('calibrate').onclick=()=>{
-if(!trackingOK)return;
-const height=Number($('phone').value);
-if(!(height>0&&height<3))return;
-floorY=position.y-height;
-status('Pavimento calibrato');
+if(!trackingOK||walls.length||pointA)return;
+const h=Number($('phone').value);
+if(!(h>0&&h<3))return;
+floorY=position.y-h;
+status('Pavimento calibrato. Scegli il punto A');
 };
 
-$('place').onclick=()=>{
-if(locked||!ret.visible||!trackingOK)return;
-
-clearAnchor();
-fixedPosition.copy(ret.position);
-wall.position.copy(fixedPosition);
-
-yaw=Math.atan2(-direction.x,-direction.z);
-wall.rotation.set(0,yaw,0);
-
-placed=true;
-locked=true;
-wall.visible=true;
-ret.visible=false;
-pendingAnchor=true;
+$('a').onclick=()=>{
+if(!ret.visible||!trackingOK)return;
+pointA=ret.position.clone();
+marker.position.copy(pointA);
+marker.visible=true;
+status('Punto A fissato. Scegli il punto B');
 controls();
-status('Parete posizionata e bloccata');
 };
 
-$('lock').onclick=()=>{
-if(!placed)return;
-locked=!locked;
+$('b').onclick=()=>{
+if(!pointA||!ret.visible||!trackingOK)return;
+
+const b=ret.position.clone();
+b.y=pointA.y;
+
+const length=Math.hypot(
+b.x-pointA.x,b.z-pointA.z
+);
+
+const h=Number($('h').value);
+const t=Number($('t').value)/100;
+
+if(!(length>=.10&&length<=30)){
+status('Lunghezza non valida: da 10 cm a 30 m');
+return;
+}
+
+if(!(h>0&&h<=6&&t>0&&t<=1)){
+status('Controlla altezza e spessore');
+return;
+}
+
+createWall(pointA,b,h,t);
+cancelPoint();
+
+status('Parete '+walls.length+' posizionata');
+measure('Ultima: '+length.toFixed(2)+' m');
 controls();
-status(locked?
-'Parete bloccata':'Parete sbloccata');
 };
 
-$('rotate').onclick=()=>{
-if(!placed||locked)return;
-yaw+=Math.PI/12;
-wall.rotation.y=yaw;
+$('cancel').onclick=()=>{
+cancelPoint();
+status('Scegli un nuovo punto A');
 };
 
-$('reset').onclick=()=>{
-clearAnchor();
-placed=false;
-locked=false;
-wall.visible=false;
+$('trace').onclick=()=>{
+trace=!trace;
+for(const w of walls)w.body.visible=!trace;
+$('trace').textContent=trace?
+'Mostra muri':'Solo traccia';
+};
+
+$('undo').onclick=()=>{
+if(!walls.length)return;
+removeWall(walls.pop());
+measure();
 controls();
-status('Scegli una nuova posizione');
+status('Ultima parete eliminata');
+};
+
+$('clear').onclick=()=>{
+if(confirm('Eliminare tutte le pareti?')){
+clearAll();
+status('Progetto cancellato');
+}
 };
 
 $('start').onclick=async()=>{
@@ -227,19 +303,19 @@ domOverlay:{root:$('ui')}
 });
 
 session.addEventListener('end',()=>{
-clearAnchor();
-if(source)source.cancel();
+clearAll();
+if(source){
+try{source.cancel()}catch(e){}
+}
 source=null;
 session=null;
 floorY=null;
-placed=false;
-locked=false;
-wall.visible=false;
-ret.visible=false;
 trackingOK=false;
+ret.visible=false;
 controls();
 $('start').textContent='Avvia AR';
 status('Sessione terminata');
+$('tracking').textContent='Tracking: attesa';
 });
 
 await renderer.xr.setSession(session);
@@ -267,8 +343,10 @@ const pose=space?frame.getViewerPose(space):null;
 
 trackingOK=!!pose;
 ret.visible=false;
+preview.visible=false;
 
 if(pose){
+
 const p=pose.transform.position;
 const q=pose.transform.orientation;
 
@@ -278,7 +356,6 @@ direction.set(0,0,-1).applyQuaternion(rotation);
 
 let surfaces=0;
 let target=null;
-lastHit=null;
 
 if(source){
 try{
@@ -290,13 +367,13 @@ const hp=hit.getPose(space);
 if(!hp)continue;
 
 matrix.fromArray(hp.transform.matrix);
+
 const normal=new T.Vector3()
 .setFromMatrixColumn(matrix,1);
 
 if(normal.y>.85){
 target=new T.Vector3()
 .setFromMatrixPosition(matrix);
-lastHit=hit;
 break;
 }
 }
@@ -305,10 +382,10 @@ break;
 
 if($('method').value==='manual'){
 target=null;
-lastHit=null;
 
 if(floorY!==null&&direction.y<-.08){
 const distance=(floorY-position.y)/direction.y;
+
 if(distance>0&&distance<15){
 target=position.clone()
 .addScaledVector(direction,distance);
@@ -316,67 +393,84 @@ target=position.clone()
 }
 }
 
-if(target&&!locked){
+if(target){
 ret.position.copy(target);
 ret.visible=true;
 }
 
-// Il mirino non modifica mai la parete.
-// La parete conserva la posizione memorizzata.
-if(placed){
-wall.position.copy(fixedPosition);
-wall.rotation.y=yaw;
+if(pointA&&target){
+const arr=previewGeometry.attributes.position;
+
+arr.setXYZ(0,pointA.x,pointA.y+.015,pointA.z);
+arr.setXYZ(1,target.x,pointA.y+.015,target.z);
+arr.needsUpdate=true;
+preview.visible=true;
+
+const length=Math.hypot(
+target.x-pointA.x,target.z-pointA.z
+);
+
+measure('A-B: '+length.toFixed(2)+' m');
 }
 
-if(pendingAnchor&&placed){
-pendingAnchor=false;
+let anchored=0;
+
+for(const w of walls){
+
+if(w.pending){
+w.pending=false;
 
 if(typeof frame.createAnchor==='function'){
+try{
 const transform=new XRRigidTransform({
-x:fixedPosition.x,
-y:fixedPosition.y,
-z:fixedPosition.z
+x:w.fixed.x,
+y:w.fixed.y,
+z:w.fixed.z
 });
 
 frame.createAnchor(transform,space)
-.then(a=>{
-if(placed&&session&&!anchor){
-anchor=a;
+.then(anchor=>{
+if(w.active&&session){
+w.anchor=anchor;
 }else{
-a.delete();
+anchor.delete();
 }
 })
 .catch(()=>{});
+}catch(e){}
 }
 }
 
-if(anchor&&placed){
+if(w.anchor){
+anchored++;
 try{
-const ap=frame.getPose(
-anchor.anchorSpace,space
-);
+const ap=frame.getPose(w.anchor.anchorSpace,space);
+
 if(ap){
 const a=ap.transform.position;
-wall.position.set(a.x,a.y,a.z);
+w.group.position.set(a.x,a.y,a.z);
 }
 }catch(e){}
 }
 
+}
+
 $('tracking').textContent=
 'Tracking: OK | Superfici: '+surfaces+
-(placed?(anchor?
-' | Ancoraggio AR':
-' | Coordinate fisse'):'')+
-(locked?' | BLOCCATA':'');
+' | Ancoraggi: '+anchored+'/'+walls.length;
 
 }else{
 $('tracking').textContent=
-'Tracking non disponibile: fermati';
+'Tracking perso: fermati';
 }
 
+controls();
 }
+
 renderer.render(scene,camera);
 });
+
+controls();
 
 if(!navigator.xr){
 status('WebXR non disponibile. Usa Chrome.');
