@@ -1,37 +1,46 @@
- 
+
 <!DOCTYPE html>
-<html lang="it">
+<html lang="it" translate="no">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>EDIL3D AR 0.3</title>
+<title>EDIL3D AR 0.4</title>
 <style>
-body{margin:0;background:#142638;color:white;font:16px Arial}
-#ui{position:absolute;top:0;left:0;right:0;padding:15px;z-index:10;pointer-events:none}
-.panel{background:#142638dd;padding:12px;border-radius:12px;pointer-events:auto}
-button,input{padding:10px;margin:4px;border:0;border-radius:8px;font-size:16px}
-button{background:#a8f0d1;color:#102820}
-input{width:65px}
-small{display:block;margin-top:10px}
+body{margin:0;background:#142638;color:white;font:15px Arial}
 canvas{position:fixed;inset:0}
+#ui{position:fixed;inset:0;z-index:10;pointer-events:none}
+.panel{background:#142638ed;padding:12px;border-radius:12px;pointer-events:auto}
+#top{position:absolute;top:12px;left:12px;right:12px}
+#bottom{position:absolute;bottom:18px;left:12px;right:12px}
+button,input{padding:9px;margin:3px;border:0;border-radius:7px;font-size:15px}
+button{background:#a8f0d1;color:#102820}
+button:disabled{opacity:.45}
+input{width:52px}
+#aim{position:absolute;top:50%;left:50%;width:32px;height:32px;border:3px solid #ff4444;border-radius:50%;transform:translate(-50%,-50%);display:none}
+#aim:after{content:'+';position:absolute;inset:0;text-align:center;line-height:32px;font-size:24px;color:white}
+small{display:block;margin-top:6px}
 </style>
 </head>
 <body>
 <div id="ui">
-<div class="panel">
-<b>EDIL3D AR · 0.3</b>
+<div id="top" class="panel">
+<b>EDIL3D AR 0.4</b>
 <p id="status">Caricamento...</p>
-L m <input id="l" type="number" value="3" step="0.1" min="0.1">
-H m <input id="h" type="number" value="2.7" step="0.1" min="0.1">
-S cm <input id="s" type="number" value="10" min="1">
+<small id="diag">Diagnostica AR</small>
+</div>
+<div id="aim"></div>
+<div id="bottom" class="panel">
+L m <input id="l" type="number" value="1" step="0.1">
+H m <input id="h" type="number" value="1" step="0.1">
+S cm <input id="s" type="number" value="10">
 <div>
 <button id="start" disabled>Avvia AR</button>
-<button id="place">Posiziona</button>
+<button id="place" disabled>Posiziona</button>
 <button id="rotate">Ruota 15°</button>
 <button id="trace">Solo traccia</button>
 <button id="reset">Riposiziona</button>
 </div>
-<small>Prototipo sperimentale. Verificare le misure con metro o laser.</small>
+<small>Prototipo: verificare con metro o laser.</small>
 </div>
 </div>
 <script type="module">
@@ -39,68 +48,92 @@ import * as T from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.modul
 const $=id=>document.getElementById(id);
 const msg=t=>$('status').textContent=t;
 const scene=new T.Scene();
-const camera=new T.PerspectiveCamera();
+const camera=new T.PerspectiveCamera(70,innerWidth/innerHeight,.01,100);
 const renderer=new T.WebGLRenderer({alpha:true,antialias:true});
 renderer.setSize(innerWidth,innerHeight);
 renderer.xr.enabled=true;
 renderer.xr.setReferenceSpaceType('local');
 document.body.appendChild(renderer.domElement);
 const marker=new T.Mesh(
-new T.RingGeometry(.07,.10,32).rotateX(-Math.PI/2),
-new T.MeshBasicMaterial({color:0x00ff99,side:T.DoubleSide})
+new T.RingGeometry(.08,.12,40).rotateX(-Math.PI/2),
+new T.MeshBasicMaterial({color:0x00ff66,side:T.DoubleSide})
 );
 marker.matrixAutoUpdate=false;
 marker.visible=false;
+marker.frustumCulled=false;
 scene.add(marker);
 const group=new T.Group();
 scene.add(group);
 group.visible=false;
-let session=null,source=null,wall=null,foot=null;
-let trace=false,busy=false;
+let session=null,source=null,wall=null;
+let busy=false,trace=false;
+let valid=false,lastHit=0;
+const point=new T.Vector3();
 function build(){
 const l=Number($('l').value);
 const h=Number($('h').value);
 const s=Number($('s').value)/100;
 if(![l,h,s].every(v=>Number.isFinite(v)&&v>0)){
-msg('Controlla le dimensioni');return false;
+msg('Dimensioni non valide');
+return false;
 }
 for(const obj of [...group.children]){
 group.remove(obj);
 obj.geometry.dispose();
 obj.material.dispose();
 }
-wall=new T.Mesh(new T.BoxGeometry(l,h,s),
-new T.MeshBasicMaterial({color:0x00dd99,transparent:true,opacity:.28,depthWrite:false}));
+wall=new T.Mesh(
+new T.BoxGeometry(l,h,s),
+new T.MeshBasicMaterial({
+color:0x00dd88,
+transparent:true,
+opacity:.4,
+depthWrite:false
+})
+);
 wall.position.set(l/2,h/2,0);
-group.add(wall);
-foot=new T.LineSegments(
-new T.EdgesGeometry(new T.BoxGeometry(l,.008,s)),
-new T.LineBasicMaterial({color:0x00ff66}));
-foot.position.set(l/2,.008,0);
-group.add(foot);
 wall.visible=!trace;
+group.add(wall);
+const base=new T.Mesh(
+new T.BoxGeometry(l,.012,s),
+new T.MeshBasicMaterial({color:0x00ff44})
+);
+base.position.set(l/2,.012,0);
+group.add(base);
+const edges=new T.LineSegments(
+new T.EdgesGeometry(wall.geometry),
+new T.LineBasicMaterial({color:0x00ff88})
+);
+edges.position.copy(wall.position);
+edges.name='edges';
+edges.visible=!trace;
+group.add(edges);
 return true;
 }
-function place(){
-if(!session||!marker.visible){
-msg('Inquadra prima il pavimento');return;
+$('place').onclick=()=>{
+if(!session||!valid||performance.now()-lastHit>500){
+msg('Punto non disponibile');
+return;
 }
 if(!build())return;
-group.position.setFromMatrixPosition(marker.matrix);
+group.position.copy(point);
 group.rotation.set(0,0,0);
 group.visible=true;
-msg('Parete posizionata. Verifica le misure.');
-}
-$('place').onclick=place;
-$('rotate').onclick=()=>{group.rotation.y+=Math.PI/12};
+msg('Parete posizionata');
+};
+$('rotate').onclick=()=>{
+if(group.visible)group.rotation.y+=Math.PI/12;
+};
 $('trace').onclick=()=>{
 trace=!trace;
 if(wall)wall.visible=!trace;
+const edges=group.getObjectByName('edges');
+if(edges)edges.visible=!trace;
 $('trace').textContent=trace?'Mostra parete':'Solo traccia';
 };
 $('reset').onclick=()=>{
 group.visible=false;
-msg('Inquadra il pavimento e premi Posiziona');
+msg('Cerca un nuovo punto sul pavimento');
 };
 $('start').onclick=async()=>{
 if(busy||session)return;
@@ -109,22 +142,26 @@ $('start').disabled=true;
 let active=null;
 try{
 active=await navigator.xr.requestSession('immersive-ar',{
-requiredFeatures:['hit-test','local','dom-overlay'],
+requiredFeatures:['hit-test','dom-overlay'],
 domOverlay:{root:$('ui')}
 });
 session=active;
 active.addEventListener('end',()=>{
 session=null;
 source=null;
+valid=false;
 marker.visible=false;
 group.visible=false;
+$('aim').style.display='none';
 $('start').disabled=false;
-msg('Sessione terminata. Puoi riavviare AR.');
+$('place').disabled=true;
+msg('Sessione terminata');
 },{once:true});
 await renderer.xr.setSession(active);
 const viewer=await active.requestReferenceSpace('viewer');
 source=await active.requestHitTestSource({space:viewer});
-msg('Muovi lentamente il telefono verso il pavimento');
+$('aim').style.display='block';
+msg('Cerca il pavimento');
 }catch(e){
 if(active&&session===active){
 try{await active.end()}catch(ignore){}
@@ -133,23 +170,41 @@ session=null;
 source=null;
 $('start').disabled=false;
 msg('Errore AR: '+e.message);
-}finally{busy=false}
+}finally{
+busy=false;
+}
 };
 $('ui').addEventListener('beforexrselect',e=>e.preventDefault());
 renderer.setAnimationLoop((time,frame)=>{
+valid=false;
 marker.visible=false;
+let count=0;
+let normalY=0;
 if(frame&&source){
 const ref=renderer.xr.getReferenceSpace();
 if(ref){
 const hits=frame.getHitTestResults(source);
-if(hits.length){
-const pose=hits[0].getPose(ref);
-if(pose){
+count=hits.length;
+for(const hit of hits){
+const pose=hit.getPose(ref);
+if(!pose)continue;
 marker.matrix.fromArray(pose.transform.matrix);
 const normal=new T.Vector3().setFromMatrixColumn(marker.matrix,1);
-marker.visible=normal.y>.9;
+normalY=normal.y;
+if(normalY>.65){
+point.setFromMatrixPosition(marker.matrix);
+marker.visible=true;
+valid=true;
+lastHit=performance.now();
+break;
 }
 }
+}
+$('diag').textContent='Superfici: '+count+' | Normale: '+normalY.toFixed(2);
+$('aim').style.borderColor=valid?'#00ff66':'#ff4444';
+$('place').disabled=!valid;
+if(!group.visible){
+msg(valid?'Superficie rilevata: premi Posiziona':count?'Cerca una superficie orizzontale':'Ricerca del pavimento...');
 }
 }
 renderer.render(scene,camera);
@@ -159,7 +214,9 @@ navigator.xr.isSessionSupported('immersive-ar').then(ok=>{
 $('start').disabled=!ok;
 msg(ok?'Pronto: premi Avvia AR':'AR non supportata');
 }).catch(e=>msg(e.message));
-}else{msg('Apri il sito HTTPS con Chrome')}
+}else{
+msg('Apri il sito HTTPS con Chrome');
+}
 </script>
 </body>
 </html>
